@@ -1,0 +1,90 @@
+# backend/app/collectors.py
+"""
+RSS + lightweight scraping collectors.
+Returns a list of items where each item is either:
+ - a dict: {"title": ..., "link": ..., "source": ..., "country": ...}
+ - or a plain string (title) — caller handles both shapes.
+This file uses only free RSS feeds and simple fallbacks.
+"""
+
+import feedparser
+import requests
+from typing import List, Dict, Any, Union
+from urllib.parse import urlparse
+
+def _safe_entries(feed_url: str, limit: int = 5) -> List[Dict[str, Any]]:
+    try:
+        f = feedparser.parse(feed_url)
+        out = []
+        for e in f.entries[:limit]:
+            title = getattr(e, "title", "") or getattr(e, "headline", "") or ""
+            link = getattr(e, "link", "") or getattr(e, "id", "") or ""
+            # try to infer source host
+            src = ""
+            try:
+                src = urlparse(link).hostname or ""
+            except Exception:
+                src = ""
+            out.append({"title": title, "link": link, "source": src})
+        return out
+    except Exception:
+        return []
+
+def fetch_rss(url: str, limit: int = 5) -> List[Union[str, Dict[str, str]]]:
+    items = _safe_entries(url, limit=limit)
+    if items:
+        return items
+    # fallback: attempt a simple requests GET and return the URL as a single title
+    try:
+        r = requests.get(url, timeout=5)
+        if r.status_code == 200:
+            return [{"title": f"Feed: {url}", "link": url, "source": url}]
+    except Exception:
+        pass
+    return []
+
+def get_all_sources(limit_per_feed: int = 5) -> List[Union[str, Dict[str, str]]]:
+    sources: List[Union[str, Dict[str, str]]] = []
+
+    # International news
+    sources += fetch_rss("https://rss.nytimes.com/services/xml/rss/nyt/World.xml", limit_per_feed)
+    sources += fetch_rss("https://feeds.bbci.co.uk/news/world/rss.xml", limit_per_feed)
+    sources += fetch_rss("https://www.aljazeera.com/xml/rss/all.xml", limit_per_feed)
+
+    # Trending tech
+    sources += fetch_rss("https://feeds.feedburner.com/TechCrunch/", limit_per_feed)
+
+    # Add some general aggregator fallback (if above blocked)
+    if not sources:
+        sources = [{"title": "No RSS available - network blocked", "link": "", "source": "fallback"}]
+
+    # dedupe by title
+    seen = set()
+    out = []
+    for item in sources:
+        title = item["title"] if isinstance(item, dict) else str(item)
+        if title in seen:
+            continue
+        seen.add(title)
+        out.append(item)
+    return out
+
+def get_india_sources(limit_per_feed: int = 5) -> List[Union[str, Dict[str, str]]]:
+    india = []
+    india += fetch_rss("https://feeds.bbci.co.uk/news/world/asia/india/rss.xml", limit_per_feed)
+    india += fetch_rss("https://timesofindia.indiatimes.com/rssfeeds/-2128936835.cms", limit_per_feed)
+    india += fetch_rss("https://www.hindustantimes.com/feeds/rss/topnews/rssfeed.xml", limit_per_feed)
+
+    if not india:
+        india = [{"title": "India: No data available (RSS blocked)", "link": "", "source": "fallback"}]
+
+    # dedupe
+    seen = set()
+    out = []
+    for item in india:
+        title = item["title"] if isinstance(item, dict) else str(item)
+        if title in seen:
+            continue
+        seen.add(title)
+        out.append(item)
+    return out

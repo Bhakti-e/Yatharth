@@ -1,0 +1,154 @@
+# backend/app/tasks.py
+import time
+import json
+from typing import List, Dict, Any, Union
+from app.config import Config
+from app.models import Claim
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+# web/search libs (ddgs is the actively maintained package)
+try:
+    from ddgs import DDGS
+except Exception:
+    DDGS = None
+
+
+import subprocess
+from app.collectors import get_all_sources, get_india_sources
+
+_engine = create_engine(Config.DATABASE_URL, future=True)
+_Session = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
+
+def _search_web(query: str, max_results: int = 6) -> List[Dict[str, Any]]:
+    results = []
+    if DDGS:
+        try:
+            with DDGS() as ddgs:
+                for r in ddgs.text(query, region="wt-wt", safesearch="moderate", max_results=max_results):
+                    # ddgs yields dict-like objects; be defensive
+                    title = r.get("title") or r.get("text") or ""
+                    link = r.get("href") or r.get("url") or ""
+                    body = r.get("body") or r.get("snippet") or ""
+                    results.append({"title": title, "link": link, "snippet": body})
+            if results:
+                return results
+        except Exception:
+            pass
+
+    # minimal fallback: return the query as single result
+    try:
+        import requests
+        _ = requests.get("https://duckduckgo.com", timeout=4)
+        return [{"title": query, "link": "", "snippet": ""}]
+    except Exception:
+        return [{"title": query, "link": "", "snippet": ""}]
+
+def _call_ollama(prompt: str) -> str:
+    if not Config.USE_OLLAMA:
+        return ""
+    cmd = ["ollama", "run", Config.OLLAMA_MODEL, prompt]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        return res.stdout.strip()
+    except Exception as e:
+        return f"OLLAMA_ERROR: {e}"
+
+def _simple_rule_verdict(claim: str, searches: List[Dict[str, Any]]) -> Dict[str, Any]:
+    lc = claim.lower()
+    authority_hits = 0
+    negative_hits = 0
+    for r in (searches or []):
+        t = (r.get("title") or "").lower()
+        s = (r.get("snippet") or "").lower()
+        src = (r.get("link") or "").lower()
+        if any(a in (t + s + src) for a in ["nytimes", "bbc", "reuters", "al jazeera", "guardian", "the hindu"]):
+            authority_hits += 1
+        if any(k in (t + s) for k in ["hoax", "fake", "satire", "misinformation", "false", "debunk"]):
+            negative_hits += 1
+
+    if "flat earth" in lc or "earth is flat" in lc:
+        return {"verdict": "False", "explanation": "Scientific consensus contradicts this claim.", "search_count": len(searches)}
+    if negative_hits > 0:
+        return {"verdict": "False", "explanation": f"Search snippets include negative indicators ({negative_hits}).", "search_count": len(searches)}
+    if authority_hits >= 2:
+        return {"verdict": "Verified", "explanation": f"Found multiple authoritative sources ({authority_hits}).", "search_count": len(searches)}
+    if authority_hits == 1:
+        return {"verdict": "Possibly Verified", "explanation": "Found an authoritative mention but not corroborated widely.", "search_count": len(searches)}
+    return {"verdict": "Unverified", "explanation": "No clear authoritative corroboration found.", "search_count": len(searches)}
+
+def analyze_and_store(claim_id: int) -> Dict[str, Any]:
+    session = _Session()
+    try:
+        claim = session.query(Claim).filter(Claim.id == claim_id).first()
+        if not claim:
+            return {"error": "claim not found", "id": claim_id}
+
+        text = claim.title or ""
+        searches = _search_web(text, max_results=6)
+
+        llm_output = ""
+        if Config.USE_OLLAMA and not Config.USE_MOCK:
+            prompt = f'You are fact-checker. Claim: "{text}"\nSearch results: {json.dumps(searches)}\nReturn JSON: {{"verdict":"Verified|False|Unverified","explanation":"short reason"}}'
+            llm_output = _call_ollama(prompt)
+            try:
+                parsed = json.loads(llm_output)
+                verdict = parsed.get("verdict") or "Unverified"
+                explanation = parsed.get("explanation") or ""
+            except Exception:
+                p = _simple_rule_verdict(text, searches)
+                verdict = p["verdict"]; explanation = p["explanation"]
+        else:
+            p = _simple_rule_verdict(text, searches)
+            verdict = p["verdict"]; explanation = p["explanation"]
+
+        claim.verdict = verdict
+        claim.explanation = explanation
+        claim.processed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if searches:
+            claim.source = searches[0].get("link") or claim.source
+        session.add(claim)
+        session.commit()
+        return {"id": claim_id, "verdict": verdict, "explanation": explanation, "llm": llm_output}
+    except Exception as e:
+        session.rollback()
+        return {"error": str(e)}
+    finally:
+        session.close()
+
+def collect_and_enqueue(limit: int = 10) -> List[int]:
+    items = []
+    try:
+        items = get_all_sources(limit_per_feed=5) or []
+    except Exception:
+        items = []
+    try:
+        items += (get_india_sources(limit_per_feed=5) or [])
+    except Exception:
+        pass
+
+    session = _Session()
+    created_ids = []
+    try:
+        for item in (items[:limit] if items else []):
+            if isinstance(item, str):
+                title = item; link = ""; source = ""; country = None
+            else:
+                title = item.get("title") or item.get("headline") or str(item)
+                link = item.get("link") or item.get("url") or ""
+                source = item.get("source") or ""
+                country = item.get("country") or None
+            if not title:
+                continue
+            exists = session.query(Claim).filter(Claim.title == title).first()
+            if exists:
+                continue
+            c = Claim(title=title, source=source, url=link, country=country)
+            session.add(c); session.flush()
+            created_ids.append(c.id)
+            # process immediately (sync)
+            analyze_and_store(c.id)
+        session.commit()
+        return created_ids
+    finally:
+        session.close()

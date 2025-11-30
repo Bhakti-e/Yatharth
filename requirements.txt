@@ -1,0 +1,11 @@
+flask
+flask-cors
+flask-limiter
+python-dotenv
+requests
+feedparser
+beautifulsoup4
+lxml
+sqlalchemy
+ddgs
+
